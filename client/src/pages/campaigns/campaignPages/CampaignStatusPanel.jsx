@@ -75,6 +75,10 @@ const fmt = (d) =>
       })
     : "—";
 
+// Next scheduled send: "Now" once that moment has arrived.
+const fmtNext = (d) =>
+  d && new Date(d).getTime() <= Date.now() + 30_000 ? "Now" : fmt(d);
+
 const n = (v) => (v ?? 0).toLocaleString();
 
 const StatBox = ({ label, value, tone = "text-slate-900", action = null }) => (
@@ -632,8 +636,12 @@ export default function CampaignStatusPanel({
                     </td>
                     <td className="px-3 py-2.5">{n(m.failed)}</td>
                     <td className="px-3 py-2.5 text-[12px]">
-                      {m.state === "sending"
-                        ? fmt(m.nextSendAt)
+                      {/* nextSendAt / resumesAt are the mailbox's real
+                          scheduled slot from the worker; they only change
+                          once that email has gone out. A slot that has
+                          already arrived (between refreshes) shows "Now". */}
+                      {m.state === "sending" || m.state === "hourly_limit"
+                        ? fmtNext(m.nextSendAt || m.resumesAt)
                         : m.resumesAt
                           ? fmt(m.resumesAt)
                           : "—"}

@@ -38,6 +38,58 @@ const parseJson = (v, fallback) => {
 
 /* ── Pure helpers (exported for tests) ─────────────────────────────────── */
 
+const fmtTime = (ms) =>
+  new Date(ms).toLocaleTimeString("en-IN", {
+    timeZone: "Asia/Kolkata",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+
+const fmtInterval = (ms) => {
+  const min = ms / 60_000;
+  if (min >= 1) {
+    const r = Math.round(min * 10) / 10;
+    return `${r} min`;
+  }
+  return `${Math.round(ms / 1000)} s`;
+};
+
+/**
+ * When can this mailbox send its next email? Mirrors the worker
+ * (waitForMailboxSlot in campaignMailer.service.js):
+ *   rule 1 — even spacing: the slot reserved in EmailAccount.nextSendAt
+ *            (fallback: last send + 60 min ÷ limit);
+ *   rule 2 — at most `limit` sends in any rolling 60 minutes.
+ * `hourlyFull` is true only when rule 2 is what holds the mailbox back —
+ * i.e. it really used up its hour early — not during normal even pacing,
+ * where the last hour is naturally "full" right after each email.
+ * The result only changes when the mailbox sends, so it doesn't creep.
+ *
+ * @param {{now:number, limit:number, sentTimes:number[], dueAt:number|null}} o
+ *        sentTimes: send times (epoch ms) of the last hour, oldest first
+ * @returns {{nextAt:number, hourlyFull:boolean}}
+ */
+export function mailboxNextSend({ now, limit, sentTimes, dueAt }) {
+  const lim = Math.max(Number(limit) || 1, 1);
+  const interval = HOUR / lim;
+  const times = (sentTimes || [])
+    .filter((t) => Number.isFinite(t) && t > now - HOUR)
+    .sort((x, y) => x - y);
+  const last = times[times.length - 1] || 0;
+  const paceAt = Number.isFinite(dueAt) && dueAt
+    ? dueAt
+    : last
+      ? last + interval
+      : now;
+  const ceilingAt =
+    times.length >= lim ? times[times.length - lim] + HOUR : 0;
+  const nextAt = Math.max(now, paceAt, ceilingAt);
+  // A ceiling within a minute of the paced slot is just normal pacing
+  // (send times are stamped a few seconds after the slot).
+  const hourlyFull = ceilingAt > now && ceilingAt > paceAt + 60_000;
+  return { nextAt, hourlyFull };
+}
+
 /**
  * Simulate sending in 15-minute steps to estimate the finish time.
  * @param {object} o
@@ -278,16 +330,37 @@ export async function buildCampaignStatus(campaignId) {
       })
     : [];
 
-  // Each mailbox's use of its hourly limit, across ALL campaigns.
+  // Each mailbox's use of its hourly limit, across ALL campaigns: the send
+  // times of the last hour (oldest first) — the worker's rule 2.
   const hourRows = mailboxIds.length
     ? await prisma.$queryRaw`
-        SELECT "accountId", count(*)::int AS n, min("sentAt") AS oldest
+        SELECT "accountId", count(*)::int AS n,
+               array_agg("sentAt" ORDER BY "sentAt") AS times
         FROM "CampaignRecipient"
         WHERE "accountId" = ANY(${mailboxIds}::int[])
           AND "status" = 'sent' AND "sentAt" >= NOW() - interval '1 hour'
         GROUP BY "accountId"`
     : [];
   const hourUse = new Map(hourRows.map((r) => [Number(r.accountId), r]));
+
+  // Each mailbox's reserved next slot (EmailAccount.nextSendAt, written by
+  // the worker — rule 1). Read as "ms from now" on the database clock so
+  // the API/database clock difference doesn't matter. The column is created
+  // by the worker; until then this is simply empty.
+  const dueRows = mailboxIds.length
+    ? await prisma.$queryRaw`
+        SELECT "id",
+               (EXTRACT(EPOCH FROM ("nextSendAt" - (NOW() AT TIME ZONE 'UTC'))) * 1000)::float8 AS "dueInMs"
+        FROM "EmailAccount"
+        WHERE "id" = ANY(${mailboxIds}::int[]) AND "nextSendAt" IS NOT NULL`.catch(
+        () => [],
+      )
+    : [];
+  const dueAtById = new Map(
+    dueRows
+      .filter((r) => Number.isFinite(Number(r.dueInMs)))
+      .map((r) => [Number(r.id), now + Number(r.dueInMs)]),
+  );
 
   // "Daily limit (all campaigns)": one query for every mailbox, using the
   // larger of the worker's counter and the emails actually sent today.
@@ -384,12 +457,6 @@ export async function buildCampaignStatus(campaignId) {
       severity = "warning";
       message = `Company daily limit reached (${sentToday}/${DAILY_LIMIT}) — resumes at the 5 PM reset`;
       resumesAt = nextResetAt;
-    } else if ((hourUse.get(a.id)?.n || 0) >= limit) {
-      const used = hourUse.get(a.id);
-      state = "hourly_limit";
-      severity = "info";
-      resumesAt = new Date(new Date(used.oldest).getTime() + HOUR);
-      message = `Used its ${limit}/hr — sends again at ${resumesAt.toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour: "numeric", minute: "2-digit" })} (limit refills every hour)`;
     } else if (isFollowup && ownPending === 0) {
       state = "done";
       severity = "ok";
@@ -415,11 +482,41 @@ export async function buildCampaignStatus(campaignId) {
       message = `${cdKind === "AUTH_ERROR" ? "Login keeps failing" : "Provider keeps refusing"} — retrying every 2 minutes${cdText ? ` (${cdText})` : ""}. You can cancel this mailbox's unsent emails below.`;
     }
 
-    if (state === "sending" && shared.length) {
-      message += ` (hourly limit shared with ${shared.length} other sending campaign${shared.length > 1 ? "s" : ""})`;
+    // Next send / hourly limit — the SAME rules the worker uses
+    // (see mailboxNextSend). BUG FIXED: "hourly limit used" used to be shown
+    // whenever the last 60 minutes held `limit` emails, with "sends again
+    // at" = oldest of them + 1 h. With even pacing that is true almost all
+    // the time, and that time moved forward by one interval after every
+    // email (8:40 → 8:42 → 8:44 …) although nothing was wrong. The time
+    // shown now is the mailbox's actual next slot and stays put until that
+    // email has gone out.
+    let nextSendAt = state === "sending" ? new Date(now) : resumesAt;
+    if (state === "sending") {
+      const pace = mailboxNextSend({
+        now,
+        limit,
+        sentTimes: (hourUse.get(a.id)?.times || []).map((t) =>
+          new Date(t).getTime(),
+        ),
+        dueAt: dueAtById.get(a.id) ?? null,
+      });
+      nextSendAt = new Date(pace.nextAt);
+      const at = fmtTime(pace.nextAt);
+      const every = fmtInterval(HOUR / limit);
+      if (pace.hourlyFull) {
+        state = "hourly_limit";
+        severity = "info";
+        resumesAt = nextSendAt;
+        etaAvailableAt = pace.nextAt;
+        message = `Used its ${limit}/hr — sends again at ${at} (limit refills every hour)`;
+      } else if (pace.nextAt - now > 60_000) {
+        message = `Sending — 1 email every ${every} (up to ${limit}/hr); next email at ${at}`;
+      }
     }
 
-    const nextSendAt = state === "sending" ? new Date(now) : resumesAt;
+    if (shared.length && ["sending", "hourly_limit"].includes(state)) {
+      message += ` (hourly limit shared with ${shared.length} other sending campaign${shared.length > 1 ? "s" : ""} — they take turns)`;
+    }
 
     return {
       id: a.id,

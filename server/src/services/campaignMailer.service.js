@@ -136,7 +136,14 @@ export const SEND_MODE =
 
 const STILL_WANTED_EVERY_MS =
   Number(process.env.STILL_WANTED_CHECK_MS) || 60_000;
-const mailboxWindow = new Map(); // accountId → { times: number[], seeded: bool, seeding: Promise|null }
+// accountId → {
+//   times:     number[]  actual send times in the last hour (rule 2),
+//   nextDue:   number    epoch ms the mailbox's next paced send is DUE (rule 1),
+//                        mirrored from EmailAccount.nextSendAt — 0 = unknown,
+//   waiters:   Set       campaign processors waiting for this mailbox,
+//   lastServed: Map      campaignId → when it last got this mailbox's slot,
+//   seeded, seeding }
+const mailboxWindow = new Map();
 
 /** Even spacing between two emails from one mailbox at `limit`/hour. */
 export function getSendIntervalMs(limit) {
@@ -144,10 +151,45 @@ export function getSendIntervalMs(limit) {
   return Math.max(MIN_GAP_MS, Math.ceil(HOUR_MS / n));
 }
 
+/* BUG FIXED — "sends again at 8:40 … 8:42 … 8:44": the resume time kept
+   moving forward and mailboxes sent slower than their hourly limit.
+
+   The next send used to be planned from the moment the previous email was
+   ACTUALLY reserved (`last + interval`, and in the database
+   `nextSendAt = NOW() + interval`). Every bit of lateness — the timer firing
+   late, the database round-trip, waiting behind another mailbox of the same
+   campaign, a refused reservation re-tried 50 ms later — was therefore added
+   to every later send as well. The schedule crept forward a little on every
+   email and never caught up, so the "next send" time kept slipping.
+
+   Now each mailbox keeps a fixed schedule: the next send is due exactly one
+   interval after the previous DUE time (not after the actual send). Small
+   lateness (up to PACING_TOLERANCE_MS) is absorbed instead of carried
+   forward; only a real gap (mailbox idle, cooldown, hourly ceiling) starts a
+   fresh schedule from "now". The hourly ceiling (rule 2) is unchanged, so a
+   mailbox still never sends more than its limit in any 60 minutes.        */
+export function pacingToleranceMs(intervalMs) {
+  return Math.min(60_000, Math.floor(intervalMs / 4));
+}
+
+/** Due time of the send after one due at `prevDue`, taken at `now`. */
+export function nextDueAfter(prevDue, now, intervalMs) {
+  const anchored =
+    prevDue && prevDue <= now && prevDue > now - pacingToleranceMs(intervalMs);
+  return (anchored ? prevDue : now) + intervalMs;
+}
+
 async function getWindow(accountId) {
   let w = mailboxWindow.get(accountId);
   if (!w) {
-    w = { times: [], seeded: false, seeding: null };
+    w = {
+      times: [],
+      nextDue: 0,
+      waiters: new Set(),
+      lastServed: new Map(),
+      seeded: false,
+      seeding: null,
+    };
     mailboxWindow.set(accountId, w);
   }
   if (!w.seeded) {
@@ -170,6 +212,15 @@ async function getWindow(accountId) {
           });
           const seeded = rows.map((r) => r.sentAt.getTime());
           w.times = [...seeded, ...w.times].sort((x, y) => x - y);
+          // Carry on with the mailbox's existing schedule (shared slot in
+          // the database), measured on the database clock.
+          if (sharedPacingAvailable && !w.nextDue) {
+            const due = await prisma.$queryRaw`
+              SELECT (EXTRACT(EPOCH FROM ("nextSendAt" - ${NOW_UTC})) * 1000)::float8 AS ms
+              FROM "EmailAccount" WHERE "id" = ${accountId}`.catch(() => []);
+            const ms = Number(due[0]?.ms);
+            if (Number.isFinite(ms) && ms > -HOUR_MS) w.nextDue = Date.now() + ms;
+          }
           w.seeded = true;
         } catch {
           /* try again next time */
@@ -359,11 +410,22 @@ async function reserveSharedSlot(accountId, intervalMs, { force = false } = {}) 
   // refused and the mailbox would lose a whole interval.
   await pendingReleases.get(accountId);
   try {
-    // force: the first email of a NEW campaign (see waitForMailboxSlot) —
-    // take the slot now; the rolling-hour ceiling was already checked.
+    // force: the first email of a NEW campaign on an otherwise idle mailbox
+    // (see waitForMailboxSlot) — take the slot now; the rolling-hour ceiling
+    // was already checked.
+    //
+    // The next slot is one interval after the slot just used (its DUE time),
+    // not after NOW(): lateness is not carried forward (see nextDueAfter).
+    const tolSecs = pacingToleranceMs(intervalMs) / 1000;
     const rows = await prisma.$queryRaw`
       UPDATE "EmailAccount" AS a
-      SET "nextSendAt" = ${NOW_UTC} + make_interval(secs => ${intervalMs / 1000}::float8)
+      SET "nextSendAt" =
+            (CASE WHEN NOT ${force}::boolean
+                       AND o.old IS NOT NULL
+                       AND o.old <= ${NOW_UTC}
+                       AND o.old > ${NOW_UTC} - make_interval(secs => ${tolSecs}::float8)
+                  THEN o.old ELSE ${NOW_UTC} END)
+            + make_interval(secs => ${intervalMs / 1000}::float8)
       FROM (
         SELECT "id", "nextSendAt" AS old
         FROM "EmailAccount" WHERE "id" = ${accountId}
@@ -371,8 +433,12 @@ async function reserveSharedSlot(accountId, intervalMs, { force = false } = {}) 
       ) AS o
       WHERE a."id" = o."id"
         AND (${force}::boolean OR o.old IS NULL OR o.old <= ${NOW_UTC})
-      RETURNING o.old::text AS prev, a."nextSendAt"::text AS next`;
-    if (rows.length) return { ok: true, token: rows[0] };
+      RETURNING o.old::text AS prev, a."nextSendAt"::text AS next,
+        GREATEST(0, EXTRACT(EPOCH FROM (a."nextSendAt" - ${NOW_UTC})) * 1000)::float8 AS "nextInMs"`;
+    if (rows.length) {
+      const { prev, next, nextInMs } = rows[0];
+      return { ok: true, token: { prev, next }, nextInMs: Number(nextInMs) };
+    }
 
     const w = await prisma.$queryRaw`
       SELECT GREATEST(0, EXTRACT(EPOCH FROM ("nextSendAt" - ${NOW_UTC})) * 1000)::float8 AS ms
@@ -461,6 +527,55 @@ export function takeSendStats() {
   return { ...s, until: Date.now(), activeCampaigns: activeCampaigns.size };
 }
 
+/* ── Campaigns sharing one mailbox take turns ──────────────────────────────
+   BUG FIXED: when several sending campaigns (e.g. a campaign and its
+   follow-ups) used the same mailbox, every free slot went to whichever
+   processor's timer happened to fire first. A campaign could lose the race
+   again and again: its mailboxes showed "Hourly limit used — sends again at
+   8:40", then 8:42, 8:44 … while the slot kept going to another campaign.
+   Now, when a slot is free, the campaign that was served LEAST recently gets
+   it (the others yield for a moment), so each campaign gets its fair share
+   of the mailbox's hourly limit and its next send actually happens.        */
+const YIELD_LOOKAHEAD_MS = 2_000; // a rival ready this soon gets the turn
+const YIELD_STEP_MS = 250;
+const MAX_YIELD_MS = 15_000; // never wait on a rival that isn't taking it
+
+const mailboxUsers = new Map(); // accountId → Map(campaignId → processors)
+
+function addMailboxUser(accountId, campaignId) {
+  let m = mailboxUsers.get(accountId);
+  if (!m) mailboxUsers.set(accountId, (m = new Map()));
+  m.set(campaignId, (m.get(campaignId) || 0) + 1);
+}
+function removeMailboxUser(accountId, campaignId) {
+  const m = mailboxUsers.get(accountId);
+  if (!m) return;
+  const n = (m.get(campaignId) || 0) - 1;
+  if (n > 0) m.set(campaignId, n);
+  else m.delete(campaignId);
+  if (!m.size) mailboxUsers.delete(accountId);
+}
+/** Another campaign in this process is sending from this mailbox. */
+function mailboxBusyElsewhere(accountId, campaignId) {
+  const m = mailboxUsers.get(accountId);
+  if (!m) return false;
+  for (const id of m.keys()) if (id !== campaignId) return true;
+  return false;
+}
+
+/** Should `me` let a rival campaign take this mailbox's free slot first? */
+function rivalHasTurn(w, me, now) {
+  const mine = w.lastServed.get(me.key) || 0;
+  for (const o of w.waiters) {
+    if (o === me || o.key === me.key) continue;
+    if (!(o.earliest <= now + YIELD_LOOKAHEAD_MS)) continue;
+    const theirs = w.lastServed.get(o.key) || 0;
+    if (theirs < mine || (theirs === mine && String(o.key) < String(me.key)))
+      return true;
+  }
+  return false;
+}
+
 async function waitForMailboxSlot(
   accountId,
   limit,
@@ -469,91 +584,134 @@ async function waitForMailboxSlot(
   gridOrigin = 0,
   campaignGate = null,
   firstSend = false,
+  campaignId = 0,
 ) {
   const w = await getWindow(accountId);
   const intervalMs = getSendIntervalMs(limit);
   let lastWantedCheck = Date.now();
-  for (;;) {
-    const now = Date.now();
-    while (w.times.length && w.times[0] <= now - HOUR_MS) w.times.shift();
-    const last = w.times[w.times.length - 1] || 0;
+  // The first email of a new campaign may skip the spacing rule only when no
+  // other campaign is sending from this mailbox — otherwise it would jump
+  // ahead of that campaign's scheduled slot and send earlier than the rate.
+  const skipSpacing = firstSend && !mailboxBusyElsewhere(accountId, campaignId);
+  const me = { key: campaignId, earliest: Infinity };
+  w.waiters.add(me);
+  let yieldedMs = 0;
+  try {
+    for (;;) {
+      const now = Date.now();
+      while (w.times.length && w.times[0] <= now - HOUR_MS) w.times.shift();
+      const last = w.times[w.times.length - 1] || 0;
 
-    // Earliest moment the next email may go (independent of `now`).
-    let earliest = 0;
-    // Rule 1 — even spacing: one email per interval.
-    // BUG FIXED (campaign started 5–10 min after it was created): the FIRST
-    // email of a new campaign waited a whole interval measured from the
-    // mailbox's last email in an EARLIER campaign (up to 6 min at 10/hr,
-    // 12 min at 5/hr). The first email now goes at once; rule 2 below still
-    // guarantees the mailbox never exceeds its hourly limit.
-    if (last && !firstSend) earliest = Math.max(earliest, last + intervalMs);
-    // Rule 2 — hard hourly ceiling (rolling 60 minutes).
-    if (w.times.length >= limit)
-      earliest = Math.max(earliest, w.times[0] + HOUR_MS);
-    // Staggered mode: offset of this mailbox's first send.
-    if (notBefore) earliest = Math.max(earliest, notBefore);
-    // Together mode: snap UP to the next round tick.
-    if (gridOrigin) {
-      earliest =
-        earliest <= gridOrigin
-          ? gridOrigin
-          : gridOrigin +
-            Math.ceil((earliest - gridOrigin) / intervalMs) * intervalMs;
-    }
-
-    // Campaign spacing (see campaignGates).
-    if (campaignGate && campaignGate.last) {
-      earliest = Math.max(earliest, campaignGate.last + campaignGate.gapMs);
-    }
-
-    const waitMs = earliest - now;
-    if (waitMs <= 0) {
-      // Reserve synchronously (no double booking). In together mode the
-      // reservation is stamped with the current round tick (not the exact
-      // wake-up ms), so the next round is exactly one interval later and
-      // a few ms of timer lateness can't push this mailbox a round behind.
-      const slot = gridOrigin
-        ? gridOrigin +
-          Math.floor((now - gridOrigin) / intervalMs) * intervalMs
-        : now;
-      w.times.push(slot); // sync: other campaigns in this process see it
-      const prevGate = campaignGate ? campaignGate.last : 0;
-      if (campaignGate) campaignGate.last = now; // sync: sibling mailboxes wait
-
-      // Authoritative, cross-process check (see reserveSharedSlot).
-      const shared = await reserveSharedSlot(accountId, intervalMs, {
-        force: firstSend,
-      });
-      if (shared.ok) {
-        sharedSlots.set(`${accountId}|${slot}`, {
-          token: shared.token,
-          gate: campaignGate,
-          gatePrev: prevGate,
-          gateAt: now,
-        });
-        return slot; // slot id
+      // Earliest moment the next email may go (independent of `now`).
+      let earliest = 0;
+      // Rule 1 — even spacing on a FIXED schedule: the mailbox's next due
+      // time (one interval after the previous due time). Before anything is
+      // known (fresh start), one interval after its last send.
+      // (A brand-new campaign on an idle mailbox sends its first email at
+      // once — see skipSpacing; rule 2 still caps the hour.)
+      if (!skipSpacing) {
+        if (w.nextDue) earliest = Math.max(earliest, w.nextDue);
+        else if (last) earliest = Math.max(earliest, last + intervalMs);
       }
-      // Another worker/campaign sent from this mailbox too recently.
-      if (campaignGate && campaignGate.last === now) campaignGate.last = prevGate;
-      const i = w.times.lastIndexOf(slot);
-      if (i >= 0) w.times.splice(i, 1);
-      await sleep(Math.min(shared.waitMs + 50, 30_000));
-      if (
-        isStillWanted &&
-        Date.now() - lastWantedCheck >= STILL_WANTED_EVERY_MS
-      ) {
+      // Rule 2 — hard hourly ceiling (rolling 60 minutes).
+      if (w.times.length >= limit)
+        earliest = Math.max(earliest, w.times[w.times.length - limit] + HOUR_MS);
+      // Staggered mode: offset of this mailbox's first send.
+      if (notBefore) earliest = Math.max(earliest, notBefore);
+      // Together mode: snap UP to the next round tick.
+      if (gridOrigin) {
+        earliest =
+          earliest <= gridOrigin
+            ? gridOrigin
+            : gridOrigin +
+              Math.ceil((earliest - gridOrigin) / intervalMs) * intervalMs;
+      }
+
+      // Campaign spacing (see campaignGates).
+      if (campaignGate && campaignGate.last) {
+        earliest = Math.max(earliest, campaignGate.last + campaignGate.gapMs);
+      }
+      me.earliest = earliest;
+
+      const waitMs = earliest - now;
+      if (waitMs <= 0) {
+        // Shared mailbox: the campaign served least recently goes first.
+        if (yieldedMs < MAX_YIELD_MS && rivalHasTurn(w, me, now)) {
+          yieldedMs += YIELD_STEP_MS;
+          await sleep(YIELD_STEP_MS);
+          continue;
+        }
+        yieldedMs = 0;
+
+        // Reserve synchronously (no double booking). In together mode the
+        // reservation is stamped with the current round tick (not the exact
+        // wake-up ms), so the next round is exactly one interval later and
+        // a few ms of timer lateness can't push this mailbox a round behind.
+        const slot = gridOrigin
+          ? gridOrigin +
+            Math.floor((now - gridOrigin) / intervalMs) * intervalMs
+          : now;
+        w.times.push(slot); // sync: other campaigns in this process see it
+        w.times.sort((x, y) => x - y);
+        const prevDue = w.nextDue;
+        // Sync estimate (other campaigns in this process wait for it); the
+        // database's answer below replaces it.
+        w.nextDue = skipSpacing ? now + intervalMs : nextDueAfter(prevDue, now, intervalMs);
+        const prevServed = w.lastServed.get(campaignId);
+        w.lastServed.set(campaignId, now);
+        const prevGate = campaignGate ? campaignGate.last : 0;
+        if (campaignGate) campaignGate.last = now; // sync: sibling mailboxes wait
+
+        // Authoritative, cross-process check (see reserveSharedSlot).
+        const shared = await reserveSharedSlot(accountId, intervalMs, {
+          force: skipSpacing,
+        });
+        if (shared.ok) {
+          if (shared.token && Number.isFinite(shared.nextInMs))
+            w.nextDue = Date.now() + shared.nextInMs;
+          sharedSlots.set(`${accountId}|${slot}`, {
+            token: shared.token,
+            gate: campaignGate,
+            gatePrev: prevGate,
+            gateAt: now,
+            duePrev: prevDue,
+            dueSet: w.nextDue,
+            campaignId,
+            servedPrev: prevServed,
+            servedAt: now,
+          });
+          return slot; // slot id
+        }
+        // Another worker/campaign holds the slot: follow the database's
+        // schedule (on its clock) instead of guessing.
+        if (campaignGate && campaignGate.last === now) campaignGate.last = prevGate;
+        if (w.lastServed.get(campaignId) === now) {
+          if (prevServed === undefined) w.lastServed.delete(campaignId);
+          else w.lastServed.set(campaignId, prevServed);
+        }
+        const i = w.times.lastIndexOf(slot);
+        if (i >= 0) w.times.splice(i, 1);
+        w.nextDue = Date.now() + shared.waitMs + 20;
+        await sleep(Math.min(shared.waitMs + 20, 30_000));
+        if (
+          isStillWanted &&
+          Date.now() - lastWantedCheck >= STILL_WANTED_EVERY_MS
+        ) {
+          lastWantedCheck = Date.now();
+          if (!(await isStillWanted())) return false;
+        }
+        continue;
+      }
+      await sleep(Math.min(waitMs, 30_000));
+      // A Stop/Pause is noticed within a minute while waiting; checking on
+      // every 30 s wake-up of every mailbox was needless database load.
+      if (isStillWanted && Date.now() - lastWantedCheck >= STILL_WANTED_EVERY_MS) {
         lastWantedCheck = Date.now();
         if (!(await isStillWanted())) return false;
       }
-      continue;
     }
-    await sleep(Math.min(waitMs, 30_000));
-    // A Stop/Pause is noticed within a minute while waiting; checking on
-    // every 30 s wake-up of every mailbox was needless database load.
-    if (isStillWanted && Date.now() - lastWantedCheck >= STILL_WANTED_EVERY_MS) {
-      lastWantedCheck = Date.now();
-      if (!(await isStillWanted())) return false;
-    }
+  } finally {
+    w.waiters.delete(me);
   }
 }
 
@@ -567,6 +725,13 @@ function releaseMailboxSlot(accountId, slot) {
   sharedSlots.delete(key);
   if (!held) return;
   releaseSharedSlot(accountId, held.token);
+  // Nothing was sent: the mailbox keeps its schedule (the slot is free
+  // again at its original due time) and the campaign keeps its turn.
+  if (w && w.nextDue === held.dueSet) w.nextDue = held.duePrev;
+  if (w && w.lastServed.get(held.campaignId) === held.servedAt) {
+    if (held.servedPrev === undefined) w.lastServed.delete(held.campaignId);
+    else w.lastServed.set(held.campaignId, held.servedPrev);
+  }
   // Nothing was sent: the campaign's spacing isn't used up either.
   if (held.gate && held.gate.last === held.gateAt) held.gate.last = held.gatePrev;
 }
@@ -2337,6 +2502,9 @@ async function processAccountBatched({
 }) {
   const senders = createSenderCache();
   const campaignGate = campaignGates.get(campaignId) || null;
+  // Lets other campaigns on this mailbox know it is shared (turn-taking and
+  // the first-send rule in waitForMailboxSlot).
+  addMailboxUser(Number(accountId), campaignId);
 
   try {
     const primary = await senders.get(accountId);
@@ -2405,6 +2573,7 @@ async function processAccountBatched({
         gridOrigin,
         campaignGate,
         firstSend,
+        campaignId,
       );
       notBefore = 0;
       if (!slot) {
@@ -2575,6 +2744,7 @@ async function processAccountBatched({
       }
     }
   } finally {
+    removeMailboxUser(Number(accountId), campaignId);
     // Always close/release sender resources for this account processor.
     try {
       senders.closeAll();
