@@ -544812,3 +544812,7 @@ Foreign key constraint violated: `Conversation_emailAccountId_fkey (index)`
 [2026-12-16T15:42:59.660Z] [Brooke.Ward@criterialeads.com] Sync error: Command failed
 [2026-12-16T15:43:04.771Z] [emma.parker@premiumcountleads.com] Sync error: Command failed
 [2026-12-16T15:43:32.860Z] [Anna.Howard@criterialeads.com] Sync error: Command failed
+[2026-12-17T17:20:49.399Z] [Brooke.Ward@criterialeads.com] Sync error: Command failed
+[2026-12-17T17:20:50.650Z] [Christina.Cook@expocriteria.com] Sync error: Command failed
+[2026-12-17T17:20:58.240Z] [emma.parker@premiumcountleads.com] Sync error: Command failed
+[2026-12-17T17:21:08.832Z] [Anna.Howard@criterialeads.com] Sync error: Command failed

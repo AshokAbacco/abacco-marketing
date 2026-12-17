@@ -1627,6 +1627,19 @@ function restoreRefusalStreak(accountId, reason, untilMs) {
   refusalStreaks.set(id, { count: Number(m[1]), firstAt: untilMs, lastAt: untilMs });
 }
 
+// A single recipient refused this many times while its mailbox keeps
+// sending other emails is skipped (marked failed) — see processRecipient.
+const ROW_REFUSAL_LIMIT = Number(process.env.ROW_REFUSAL_LIMIT) || 3;
+
+/** Refusal count/start of a row from its "Waiting (refused N× since …)" error. */
+export function nextRowRefusal(error) {
+  const m = /^Waiting \(refused (\d+)× since ([^)]+)\)/.exec(String(error || ""));
+  const since = m ? Date.parse(m[2]) : NaN;
+  return m && Number.isFinite(since)
+    ? { count: Number(m[1]) + 1, since }
+    : { count: 1, since: Date.now() };
+}
+
 // Only these mean the mailbox is done for the whole day.
 const DAILY_QUOTA_RE =
   /(5\.4\.5|user sending quota|daily (user )?sending|exceeded (the )?daily (limit|quota))/i;
@@ -2084,8 +2097,15 @@ async function claimNextBatch({ campaignId, accountId, userId, ctx }) {
     const take = 1;
     void capRoom;
 
-    const claimed = isFollowup
-      ? await prisma.$queryRaw`
+    /* BUG FIXED — one refused email blocked the whole queue: rows were
+       always claimed in id order, and a row the provider refused went back
+       to "pending" with the same id, so the SAME email was retried first
+       every time and the others never got a turn. Now rows waiting after a
+       provider refusal ("Waiting…" error) are claimed only when no fresh
+       row is left — the next attempt uses a different recipient.        */
+    const claimRows = (fresh) =>
+      isFollowup
+        ? prisma.$queryRaw`
           UPDATE "CampaignRecipient"
           SET "status" = 'processing', "updatedAt" = NOW()
           WHERE "id" IN (
@@ -2093,21 +2113,25 @@ async function claimNextBatch({ campaignId, accountId, userId, ctx }) {
             WHERE "campaignId" = ${campaignId} 
               AND "accountId" = ${accountId} 
               AND "status" = 'pending'
+              AND (NOT ${fresh}::boolean OR "error" IS NULL OR "error" NOT LIKE 'Waiting%')
             ORDER BY "id" LIMIT ${take}
             FOR UPDATE SKIP LOCKED
-          ) RETURNING "id", "email", "retryCount"
+          ) RETURNING "id", "email", "retryCount", "error"
         `
-      : await prisma.$queryRaw`
+        : prisma.$queryRaw`
           UPDATE "CampaignRecipient"
           SET "status" = 'processing', "updatedAt" = NOW(), "accountId" = ${accountId}
           WHERE "id" IN (
             SELECT "id" FROM "CampaignRecipient"
             WHERE "campaignId" = ${campaignId} 
               AND "status" = 'pending'
+              AND (NOT ${fresh}::boolean OR "error" IS NULL OR "error" NOT LIKE 'Waiting%')
             ORDER BY "id" LIMIT ${take}
             FOR UPDATE SKIP LOCKED
-          ) RETURNING "id", "email", "retryCount"
+          ) RETURNING "id", "email", "retryCount", "error"
         `;
+    let claimed = await claimRows(true);
+    if (claimed.length === 0) claimed = await claimRows(false);
 
     if (claimed.length === 0) {
       return { reason: "no free row", action: "wait", ms: 2000 };
@@ -2293,6 +2317,53 @@ async function processRecipient(recipient, ctx) {
      */
     if (err?.accountPaused || isQuotaError(err) || isAccountAuthError(err)) {
       const targetAccountId = err?.accountId || ctx.account.id;
+      const refusal = nextRowRefusal(recipient.error);
+
+      /* One recipient the provider keeps refusing must not hold up the
+         campaign. After ROW_REFUSAL_LIMIT refusals of THIS row, if the same
+         mailbox has sent other emails since its first refusal (so the
+         mailbox itself works), the row is marked failed and skipped. If the
+         mailbox sent nothing since, the mailbox is what's blocked: keep the
+         row and wait (no recipient is thrown away for a mailbox problem). */
+      if (
+        refusal.count >= ROW_REFUSAL_LIMIT &&
+        isQuotaError(err) &&
+        !err?.dailyLimitReached &&
+        !err?.accountPaused &&
+        !isAccountAuthError(err)
+      ) {
+        const sentSince = await prisma.campaignRecipient
+          .count({
+            where: {
+              accountId: Number(targetAccountId),
+              status: "sent",
+              sentAt: { gt: new Date(refusal.since) },
+            },
+          })
+          .catch(() => 0);
+        if (sentSince > 0) {
+          console.warn(
+            `⏭️ ${recipient.email} skipped — provider refused it ${refusal.count}× ` +
+              `while mailbox ${targetAccountId} sent ${sentSince} other email(s): ${err.message}`,
+          );
+          await prisma.campaignRecipient
+            .updateMany({
+              where: { id: recipient.id, status: "processing" },
+              data: {
+                status: "failed",
+                lastTriedAt: new Date(),
+                updatedAt: new Date(),
+                error:
+                  `Skipped: the provider refused this recipient ${refusal.count} times ` +
+                  `while the mailbox sent other emails normally — ` +
+                  String(err.message || "").slice(0, 300),
+              },
+            })
+            .catch(() => {});
+          // The mailbox is fine: no cooldown for it.
+          return { outcome: "failed" };
+        }
+      }
 
       if (err?.dailyLimitReached) {
         // Mailbox used its daily limit. Nothing to cool down: the row goes
@@ -2349,7 +2420,9 @@ async function processRecipient(recipient, ctx) {
           data: {
             status: "pending",
             updatedAt: new Date(),
-            error: `Waiting: ${String(err.message || "Account cannot send").slice(0, 200)}`,
+            // "Waiting (refused N× since <ISO>): …" — read by nextRowRefusal
+            // and by the claim order (refused rows go to the back).
+            error: `Waiting (refused ${refusal.count}× since ${new Date(refusal.since).toISOString()}): ${String(err.message || "Account cannot send").slice(0, 200)}`,
           },
         })
         .catch((releaseErr) => {

@@ -295,8 +295,13 @@ async function writeHeartbeat() {
  * pauses) is cleared every time the worker starts.
  */
 async function clearOldPauses() {
-  // Cooldowns are 2 minutes now; anything longer is left over from old code.
-  const inAnHour = new Date(Date.now() + 5 * 60_000);
+  // Only clear cooldowns that are longer than anything current code sets
+  // (left over from the old 24 h quota pauses). BUG FIXED: this used to clear
+  // every cooldown longer than 5 minutes, so each worker restart (or a second
+  // worker starting on a PC) wiped the longer "provider refused" waits and
+  // the mailbox was hammered again at once. Current code waits at most 3 h
+  // after repeated "daily limit exceeded" refusals.
+  const inAnHour = new Date(Date.now() + 4 * 60 * 60_000);
   const [paused, cooldowns] = await Promise.all([
     prisma.emailAccount.updateMany({
       where: { sendingPausedAt: { not: null } },
