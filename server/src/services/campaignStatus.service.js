@@ -438,7 +438,10 @@ export async function buildCampaignStatus(campaignId) {
     } else if (cooldownUntil && cdKind === "QUOTA_EXHAUSTED") {
       state = "provider_limit";
       severity = "warning";
-      message = `Provider refused (limit/quota) — retrying automatically every 2 minutes${cdText ? ` (${cdText})` : ""}`;
+      // The time shown is the actual next retry. It only moves if the
+      // provider refuses that retry too — and each refusal in a row now
+      // waits longer (worker: nextProviderBackoff).
+      message = `Provider refused this mailbox (limit/quota) — next retry at ${fmtTime(cooldownUntil.getTime())}; the wait gets longer after each refusal${cdText ? ` (${cdText})` : ""}`;
       resumesAt = cooldownUntil;
       etaAvailableAt = cooldownUntil.getTime();
     } else if (cooldownUntil) {
@@ -479,7 +482,7 @@ export async function buildCampaignStatus(campaignId) {
     ) {
       state = cdKind === "AUTH_ERROR" ? "login_failed" : "provider_limit";
       severity = cdKind === "AUTH_ERROR" ? "error" : "warning";
-      message = `${cdKind === "AUTH_ERROR" ? "Login keeps failing" : "Provider keeps refusing"} — retrying every 2 minutes${cdText ? ` (${cdText})` : ""}. You can cancel this mailbox's unsent emails below.`;
+      message = `${cdKind === "AUTH_ERROR" ? "Login keeps failing — retrying every 2 minutes" : "Provider keeps refusing — retrying now, then with longer waits"}${cdText ? ` (${cdText})` : ""}. You can cancel this mailbox's unsent emails below.`;
     }
 
     // Next send / hourly limit — the SAME rules the worker uses
@@ -844,18 +847,30 @@ function summarize({
   const hourlyFull = mailboxes.filter((m) => m.state === "hourly_limit");
   const byState = {};
   for (const m of blocked) byState[m.state] = (byState[m.state] || 0) + 1;
+  // [one mailbox, several mailboxes]
   const LABEL = {
-    daily_cap: "reached their daily cap",
-    company_limit: "hit the company daily limit",
-    provider_limit: "were slowed down by the provider",
-    cooldown: "are in a short cooldown",
-    login_failed: "have a login failure",
-    admin_paused: "are paused by an admin",
-    removed: "were deleted",
+    daily_cap: ["reached its daily cap", "reached their daily cap"],
+    company_limit: ["hit the company daily limit", "hit the company daily limit"],
+    provider_limit: [
+      "is being refused by the provider (Gmail/Outlook limit)",
+      "are being refused by the provider (Gmail/Outlook limit)",
+    ],
+    cooldown: ["is in a short cooldown", "are in a short cooldown"],
+    login_failed: ["has a login failure", "have a login failure"],
+    admin_paused: ["is paused by an admin", "are paused by an admin"],
+    removed: ["was deleted", "were deleted"],
   };
   const blockedText = Object.entries(byState)
-    .map(([s, n]) => `${n} ${LABEL[s] || s}`)
+    .map(([s, n]) => {
+      const l = LABEL[s] || [s, s];
+      return `${n} mailbox${n > 1 ? "es" : ""} ${n > 1 ? l[1] : l[0]}`;
+    })
     .join(", ");
+  // Provider refusals and cooldowns end in a RETRY, which can be refused
+  // again; say "next retry", not "resumes", so the time isn't a promise.
+  const onlyRetries = blocked.every((m) =>
+    ["provider_limit", "cooldown", "login_failed"].includes(m.state),
+  );
   const nextResume = blocked
     .map((m) => m.resumesAt && new Date(m.resumesAt).getTime())
     .filter((t) => t && t > now)
@@ -891,7 +906,11 @@ function summarize({
         : "Waiting (will resume automatically)",
       message:
         `${remaining} recipient(s) left, but no mailbox can send right now: ${blockedText || "no mailboxes"}.` +
-        (nextResume ? ` Next mailbox resumes at ${fmt(nextResume)} IST.` : "") +
+        (nextResume
+          ? onlyRetries
+            ? ` Next retry at ${fmt(nextResume)} IST (if the provider refuses again, the next wait is longer).`
+            : ` Next mailbox resumes at ${fmt(nextResume)} IST.`
+          : "") +
         (hard
           ? " Fix the mailboxes listed below — sending restarts by itself."
           : " No action needed."),
@@ -908,7 +927,7 @@ function summarize({
       `${remaining} left${eta.at ? `, expected to finish ${fmt(eta.at)} IST (in ${eta.in})` : ""}.` +
       (k.processing ? ` ${k.processing} going out right now.` : "") +
       (blocked.length
-        ? ` ${blocked.length} mailbox(es) waiting: ${blockedText}.`
+        ? ` Waiting: ${blockedText}.`
         : ""),
   };
 }

@@ -1564,6 +1564,69 @@ const QUOTA_COOLDOWN_MS = RETRY_EVERY_MS;
 // Login failed: retry this often (so a fixed password resumes by itself).
 // Not shorter: "Too many bad auth attempts" gets worse with fast retries.
 const AUTH_RETRY_MS = RETRY_EVERY_MS;
+/* ── Provider refusals: wait longer after each refusal in a row ────────────
+   BUG FIXED — "Waiting … slowed down by the provider. Next mailbox resumes
+   at 10:31 pm" → 10:34 → 10:37 …: when Gmail/Outlook refused a mailbox
+   ("421 4.7.28 unusual rate", "550 5.4.5 daily user sending limit
+   exceeded" …), the worker rested it for only 2 minutes, tried again, was
+   refused again, rested 2 more minutes — forever. Every refusal pushed the
+   resume time 2–3 minutes forward, nothing was sent, and hammering the
+   provider every few minutes keeps its block in place (Google explicitly
+   says to slow down after 4.7.28).
+   Now each further refusal in a row waits longer, and a "daily limit" refusal
+   starts with a long wait. The streak resets as soon as the mailbox sends
+   successfully, so a one-off "slow down" still only costs 2 minutes.     */
+const minutesList = (env, dflt) =>
+  String(process.env[env] || dflt)
+    .split(",")
+    .map((m) => Number(m.trim()) * 60_000)
+    .filter((ms) => ms > 0);
+const RATE_LIMIT_BACKOFF_MS = minutesList(
+  "PROVIDER_RETRY_BACKOFF_MIN",
+  `${RETRY_EVERY_MS / 60_000},5,10,20,40,60`,
+);
+const DAILY_QUOTA_BACKOFF_MS = minutesList(
+  "DAILY_QUOTA_RETRY_BACKOFF_MIN",
+  "30,60,120,180",
+);
+const STREAK_FORGET_MS = 6 * 60 * 60_000; // an old streak no longer counts
+const refusalStreaks = new Map(); // accountId → { count, firstAt, lastAt }
+
+const fmtIst = (ms) =>
+  new Date(ms).toLocaleTimeString("en-IN", {
+    timeZone: "Asia/Kolkata",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+
+/** Count one more provider refusal; returns { waitMs, count, firstAt }. */
+function nextProviderBackoff(accountId, daily) {
+  const id = Number(accountId);
+  const now = Date.now();
+  let s = refusalStreaks.get(id);
+  if (!s || now - s.lastAt > STREAK_FORGET_MS) s = { count: 0, firstAt: now };
+  s.count += 1;
+  s.lastAt = now;
+  refusalStreaks.set(id, s);
+  const steps = daily ? DAILY_QUOTA_BACKOFF_MS : RATE_LIMIT_BACKOFF_MS;
+  const waitMs = steps[Math.min(s.count - 1, steps.length - 1)] || RETRY_EVERY_MS;
+  return { waitMs, count: s.count, firstAt: s.firstAt };
+}
+
+/** The mailbox sent successfully: the provider accepts it again. */
+function clearRefusalStreak(accountId) {
+  refusalStreaks.delete(Number(accountId));
+}
+
+/** After a restart, pick the streak back up from the saved reason. */
+function restoreRefusalStreak(accountId, reason, untilMs) {
+  const id = Number(accountId);
+  if (refusalStreaks.has(id)) return;
+  const m = /refused (\d+)× in a row/.exec(String(reason || ""));
+  if (!m || !untilMs || Date.now() - untilMs > STREAK_FORGET_MS) return;
+  refusalStreaks.set(id, { count: Number(m[1]), firstAt: untilMs, lastAt: untilMs });
+}
+
 // Only these mean the mailbox is done for the whole day.
 const DAILY_QUOTA_RE =
   /(5\.4\.5|user sending quota|daily (user )?sending|exceeded (the )?daily (limit|quota))/i;
@@ -1605,6 +1668,8 @@ async function getAccountPause(accountId) {
 
   // A cooldown saved by a previous worker run is honoured after a restart.
   const cd = row?.sendingCooldownUntil;
+  if (cd && String(row.sendingCooldownReason || "").startsWith("QUOTA_EXHAUSTED"))
+    restoreRefusalStreak(accountId, row.sendingCooldownReason, cd.getTime());
   if (cd && cd > new Date() && !accountStateCache.has(Number(accountId))) {
     const [kind] = String(row.sendingCooldownReason || "COOLDOWN").split(":");
     accountStateCache.set(Number(accountId), {
@@ -2252,11 +2317,17 @@ async function processRecipient(recipient, ctx) {
         const daily = DAILY_QUOTA_RE.test(
           `${err?.response || ""} ${err?.message || ""}`,
         );
+        // Each refusal in a row waits longer (see nextProviderBackoff).
+        const b = nextProviderBackoff(targetAccountId, daily);
+        const streak =
+          b.count > 1
+            ? `refused ${b.count}× in a row since ${fmtIst(b.firstAt)} IST — `
+            : "";
         setAccountState(
           targetAccountId,
           ACCOUNT_STATES.QUOTA_EXHAUSTED,
-          daily ? QUOTA_COOLDOWN_MS : RATE_LIMIT_COOLDOWN_MS,
-          err.message,
+          b.waitMs,
+          `${streak}${err.message}`,
         );
       } else {
         setAccountState(
@@ -2949,6 +3020,7 @@ async function sendOneNormal({ recipient, ctx, assignment }) {
    * so the recipient will not be sent again.
    */
 
+  clearRefusalStreak(account.id);
   await markSent(recipient.id, {
     accountId: account.id,
     sentBodyHtml: html,
@@ -3233,6 +3305,7 @@ async function sendOneFollowup({ recipient, ctx, assignment }) {
     throw err;
   }
 
+  clearRefusalStreak(actualAccount.id);
   await markSent(recipient.id, {
     sentBodyHtml: html,
     sentSubject: prevEmail.sentSubject ?? fallbackSubject,
